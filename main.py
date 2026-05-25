@@ -50,6 +50,9 @@ MAX_HISTORY     = 10
 RATE_LIMIT_SECS = 3
 REQUEST_TIMEOUT = 15.0
 
+DAILY_LIMIT     = 50       # максимум запросов от одного юзера в сутки
+DAILY_LIMIT_TTL = 86400    # 24 часа в секундах
+
 # ─── Глобальная httpx сессия (фикс #3: connection reuse) ─────────────────────
 http_client: httpx.AsyncClient = None
 
@@ -63,6 +66,9 @@ async def get_http_client() -> httpx.AsyncClient:
 
 # ─── История в памяти (массив) ───────────────────────────────────────────────
 user_histories: dict[int, list[dict]] = {}
+
+# Суточные счётчики: user_id -> {"count": int, "reset_at": float}
+user_daily_counts: dict[int, dict] = {}
 
 # Константы для различия успешного ответа от ошибки (фикс #1)
 _ERROR_MARKER = "__ERROR__"
@@ -79,6 +85,23 @@ def add_to_history(user_id: int, role: str, content: str) -> None:
     history.append({"role": role, "content": content})
     if len(history) > MAX_HISTORY:
         user_histories[user_id] = history[-MAX_HISTORY:]
+
+
+def check_daily_limit(user_id: int) -> bool:
+    """Возвращает True если лимит НЕ превышен, False если превышен."""
+    now = time.time()
+    entry = user_daily_counts.get(user_id)
+
+    if entry is None or now >= entry["reset_at"]:
+        # Первый запрос или сутки истекли — сбрасываем счётчик
+        user_daily_counts[user_id] = {"count": 1, "reset_at": now + DAILY_LIMIT_TTL}
+        return True
+
+    if entry["count"] >= DAILY_LIMIT:
+        return False
+
+    entry["count"] += 1
+    return True
 
 
 # ─── Rate Limiting Middleware (фикс #2: silent drop) ─────────────────────────
@@ -187,6 +210,16 @@ async def process_query(user_message: str, reply_target: Message, user_id: int) 
         return
 
     async with get_user_lock(user_id):
+        if not check_daily_limit(user_id):
+            try:
+                await placeholder.edit_text(
+                    "⚠️ Вы достигли лимита в 50 сообщений в сутки.\n"
+                    "Лимит обновится через 24 часа — буду рада помочь снова! 🌸"
+                )
+            except Exception:
+                pass
+            return
+
         try:
             history       = get_history(user_id)
             response_text = await ask(user_message, history)
